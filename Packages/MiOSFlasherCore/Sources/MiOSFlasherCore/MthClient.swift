@@ -474,7 +474,7 @@ public final class MthClient {
 
         for _ in 0..<64 {
             let response = try rpc(.fsList, slot: 0, offset: offset, length: 4, payload: payload)
-            let count = response.i32le(at: 12)
+            let count = Int(response.i32le(at: 12))
             guard count >= 0, count <= 4,
                   response.i32le(at: 16) >= count * 72,
                   response.count >= 24 + count * 72 else {
