@@ -15,6 +15,9 @@ final class FakeRpcChannel: RpcChannel {
     var lastDataLength = 0
     var uploadedBytes = [UInt8]()
     var calls: [UInt8] = []
+    var lastRequestSlot = -1
+    var lastRequestOffset = 0
+    var lastRequestPayload = [UInt8]()
 
     init(label: String = "TCP 16869") {
         self.label = label
@@ -43,6 +46,9 @@ final class FakeRpcChannel: RpcChannel {
         let offset = Int(packet.i32le(at: 12))
         let length = Int(packet.i32le(at: 16))
         let payload = packet.count > 24 ? Array(packet[24...]) : []
+        lastRequestSlot = slot
+        lastRequestOffset = offset
+        lastRequestPayload = payload
 
         switch MthClient.Op(rawValue: op) {
         case .hello:
@@ -87,12 +93,77 @@ final class FakeRpcChannel: RpcChannel {
         case .select:
             activeSlot = slot
             return response(op: op, slot: slot, status: 0, reqId: reqId, offset: 0, length: 0, crc: catalogSeq, body: [])
+        case .fsStat:
+            var body = [UInt8](repeating: 0, count: 24)
+            Self.writeU32(2_000_000, to: &body, at: 0)
+            Self.writeU32(1_200_000, to: &body, at: 4)
+            Self.writeU32(800_000, to: &body, at: 8)
+            Self.writeU32(200_000, to: &body, at: 12)
+            Self.writeU32(12_000, to: &body, at: 16)
+            body[20] = 4
+            body[21] = 0
+            body[22] = 3
+            body[23] = 2
+            return response(op: op, slot: slot == 1 ? 2 : 0, status: 0, reqId: reqId,
+                            offset: slot == 1 ? 12_000 : 0, length: 24, crc: 0, body: body)
+        case .fsList:
+            var body = [UInt8](repeating: 0, count: 72)
+            Self.writeU32(4096, to: &body, at: 0)
+            let directoryPath = String(decoding: payload.dropLast(), as: UTF8.self)
+            body[4] = directoryPath == "/data" ? 1 : 0
+            body[5] = directoryPath == "/data" ? 3 : 2
+            let name = Array((directoryPath == "/data" ? "mios" : "orphan.ntm").utf8)
+            body.replaceSubrange(8..<(8 + name.count), with: name)
+            return response(op: op, slot: 0, status: 0, reqId: reqId,
+                            offset: 1, length: 72, crc: 0, body: body)
+        case .rangeGet, .rangeSet:
+            var body = [UInt8](repeating: 0, count: 32)
+            Self.writeU16(op == MthClient.Op.rangeSet.rawValue ? offset : 570, to: &body, at: 0)
+            body[2] = 2
+            body[3] = 0x1E
+            Self.writeU16(4600, to: &body, at: 4)
+            Self.writeU16(570, to: &body, at: 6)
+            Self.writeU16(4200, to: &body, at: 8)
+            Self.writeU16(2500, to: &body, at: 10)
+            Self.writeU16(2600, to: &body, at: 12)
+            Self.writeU16(2700, to: &body, at: 14)
+            Self.writeU16(1200, to: &body, at: 16)
+            Self.writeU16(UInt16(bitPattern: Int16(-5)), to: &body, at: 18)
+            Self.writeU32(1234, to: &body, at: 20)
+            Self.writeU16(5200, to: &body, at: 24)
+            body[26] = 20
+            body[27] = 65
+            Self.writeU32(8, to: &body, at: 28)
+            return response(op: op, slot: 0, status: 0, reqId: reqId,
+                            offset: 0, length: 32, crc: 0, body: body)
+        case .fsDelete:
+            return response(op: op, slot: slot, status: 0, reqId: reqId,
+                            offset: 4096, length: 0, crc: 0, body: [])
         case .delete, .abort, .none:
             return response(op: op, slot: slot, status: 0, reqId: reqId, offset: 0, length: 0, crc: 0, body: [])
         }
     }
 
     var dataStatus = 0
+
+    private static func writeU16(_ value: Int, to bytes: inout [UInt8], at offset: Int) {
+        bytes[offset] = UInt8(value & 0xFF)
+        bytes[offset + 1] = UInt8((value >> 8) & 0xFF)
+    }
+
+    private static func writeU16(_ value: UInt16, to bytes: inout [UInt8], at offset: Int) {
+        writeU16(Int(value), to: &bytes, at: offset)
+    }
+
+    private static func writeU32(_ value: UInt32, to bytes: inout [UInt8], at offset: Int) {
+        for index in 0..<4 {
+            bytes[offset + index] = UInt8((value >> (index * 8)) & 0xFF)
+        }
+    }
+
+    private static func writeU32(_ value: Int, to bytes: inout [UInt8], at offset: Int) {
+        writeU32(UInt32(value), to: &bytes, at: offset)
+    }
 
     func close() {}
 }
@@ -138,6 +209,19 @@ final class MthClientTests: XCTestCase {
         XCTAssertTrue(channel.calls.contains(MthClient.Op.abort.rawValue))
     }
 
+    func testUploadStopsImmediatelyWhenDashboardReportsNoSpace() throws {
+        let channel = FakeRpcChannel()
+        channel.dataStatus = MthStatus.noSpace.rawValue
+        let client = MthClient(channel: channel)
+        let data = try themeFixture()
+        let package = try NtmPackage.validate(data)
+
+        XCTAssertThrowsError(try client.upload(package, data: data, autoActivate: true)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("空间不足"), error.localizedDescription)
+        }
+        XCTAssertEqual(channel.calls.filter { $0 == MthClient.Op.begin.rawValue }.count, 1)
+    }
+
     func testCatalogParsing() throws {
         let channel = FakeRpcChannel()
         channel.uploadedBytes = [1, 2, 3, 4]
@@ -160,5 +244,61 @@ final class MthClientTests: XCTestCase {
         XCTAssertEqual(result.activeSlot, 5)
         try client.delete(slot: 5, expectedSeq: 77, expectedCrc: 0x1234, enforceIdentity: true)
         XCTAssertEqual(Array(channel.calls.suffix(2)), [MthClient.Op.select.rawValue, MthClient.Op.delete.rawValue])
+    }
+
+    func testSmartRangeStatusAndConfiguration() throws {
+        let channel = FakeRpcChannel()
+        let client = MthClient(channel: channel)
+
+        let status = try client.smartRangeStatus()
+        XCTAssertEqual(status.capacityDah, 570)
+        XCTAssertEqual(status.ambientTempC, -5)
+        XCTAssertEqual(status.lifetimeKm, 1234)
+        XCTAssertTrue(status.isEnabled)
+        XCTAssertTrue(status.isLiveCurrOk)
+
+        let updated = try client.configureSmartRange(capacityDah: 1400, resetLearning: true)
+        XCTAssertEqual(updated.capacityDah, 1400)
+        XCTAssertEqual(channel.calls.suffix(1).first, MthClient.Op.rangeSet.rawValue)
+        XCTAssertEqual(channel.lastRequestSlot, 1)
+        XCTAssertEqual(channel.lastRequestOffset, 1400)
+    }
+
+    func testSmartRangeRejectsOutOfRangeCapacity() throws {
+        let client = MthClient(channel: FakeRpcChannel())
+        XCTAssertThrowsError(try client.configureSmartRange(capacityDah: 99))
+        XCTAssertThrowsError(try client.configureSmartRange(capacityDah: 2501))
+    }
+
+    func testFilesystemStatListingAndSafeDeletion() throws {
+        let channel = FakeRpcChannel()
+        let client = MthClient(channel: channel)
+
+        let stats = try client.fsStat()
+        XCTAssertEqual(stats.totalBytes, 2_000_000)
+        XCTAssertEqual(stats.orphanFiles, 2)
+
+        let cleaned = try client.fsStat(cleanOrphans: true)
+        XCTAssertEqual(cleaned.reclaimedBytes, 12_000)
+        XCTAssertEqual(cleaned.reclaimedFiles, 2)
+        XCTAssertEqual(channel.lastRequestSlot, 1)
+
+        let entries = try client.listFsDir(path: "/data/")
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(entries[0].fullPath, "/data/mios")
+        XCTAssertTrue(entries[0].isDirectory)
+        XCTAssertFalse(entries[0].canDelete)
+
+        XCTAssertThrowsError(try client.listFsDir(path: "/data/../etc"))
+        let files = try client.listFsDir(path: "/data/mios")
+        XCTAssertTrue(files[0].canDelete)
+        XCTAssertEqual(try client.deleteFsEntry(files[0]), 4096)
+        XCTAssertEqual(channel.lastRequestPayload, Array("/data/mios/orphan.ntm".utf8) + [0])
+        let systemFile = MthClient.FsEntry(name: "system.cfg",
+                                           fullPath: "/data/system.cfg",
+                                           size: 1024,
+                                           isDirectory: false,
+                                           tag: 0)
+        XCTAssertThrowsError(try client.deleteFsEntry(systemFile))
     }
 }

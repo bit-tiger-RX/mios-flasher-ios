@@ -29,7 +29,7 @@ enum FirmwareChoice: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .mios: return "mios-tft v1.6.3（米系主题）"
+        case .mios: return "mios-tft v1.7.1（米系主题）"
         case .stock: return "原厂 2.5.15 回滚包"
         case .custom: return "本地自定义固件"
         }
@@ -37,7 +37,7 @@ enum FirmwareChoice: String, CaseIterable, Identifiable {
 
     var shortTitle: String {
         switch self {
-        case .mios: return "米系 v1.6.3"
+        case .mios: return "米系 v1.7.1"
         case .stock: return "原厂回滚"
         case .custom: return "自定义"
         }
@@ -120,6 +120,11 @@ final class AppModel: ObservableObject {
     @Published var themeBusy = false
     @Published var importedThemeName: String?
     @Published var importedThemeData: [UInt8]?
+    @Published var smartRangeCapacityInput = ""
+    @Published var smartRangeStatus: MthClient.SmartRangeStatus?
+    @Published var dataFsStat: MthClient.FsStat?
+    @Published var dataFsEntries: [MthClient.FsEntry] = []
+    @Published var dataFsPath = "/data"
 
     // MARK: Log
     @Published var logs: [String] = []
@@ -136,8 +141,8 @@ final class AppModel: ObservableObject {
     private var flashToken: CancelToken?
 
     static let miosAsset = FirmwareAsset(resourceName: "mios-tft",
-                                         expectedSize: 4_162_727,
-                                         expectedSha256: "8aaac7090f0c785706a96bac9c4d962c7eaa532520f1912975cf80536a6dd65b")
+                                         expectedSize: 4_165_157,
+                                         expectedSha256: "d150fbf27ffccf94c002f0da34424456d1d4e997369b519f3092e631f6bf8eef")
     static let stockAsset = FirmwareAsset(resourceName: "Stock_TFT_2.5.15_FullAB_Rollback",
                                           expectedSize: 3_995_664,
                                           expectedSha256: "5e1ad2ce64c94f03183f2679c8ab5abc6c83dca2040d34332291b1be55db0a6a")
@@ -194,7 +199,7 @@ final class AppModel: ObservableObject {
         }
         session.start()
         savedKeyCount = keyStore.count()
-        log("miosflasher iOS v1.6.3 初始化完成")
+        log("miosflasher iOS v1.7.1 初始化完成")
         log(AppModel.hasBundledMios
             ? "内置固件 #1: mios-tft.bin (\(AppModel.miosAsset.expectedSize) B)"
             : "未内置 mios-tft.bin，请从本地导入固件")
@@ -518,7 +523,7 @@ final class AppModel: ObservableObject {
         switch choice {
         case .mios:
             let data = try loadBundled(AppModel.miosAsset)
-            return (data, "米系 mios-tft v1.6.3")
+            return (data, "米系 mios-tft v1.7.1")
         case .stock:
             let data = try loadBundled(AppModel.stockAsset)
             return (data, "原厂 2.5.15 回滚包")
@@ -683,11 +688,18 @@ final class AppModel: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let client = try self.makeThemeClient(host: host)
+                defer { client.close() }
                 let catalog = try client.catalog()
-                client.close()
+                let fsStat = try self.optionalIfUnsupported { try client.fsStat() }
+                let smartRange = try self.optionalIfUnsupported { try client.smartRangeStatus() }
                 self.ui {
                     self.themeBusy = false
                     self.catalog = catalog
+                    self.dataFsStat = fsStat
+                    self.smartRangeStatus = smartRange
+                    if let smartRange, smartRange.capacityDah >= 100 {
+                        self.smartRangeCapacityInput = String(format: "%.1f", Double(smartRange.capacityDah) / 10.0)
+                    }
                     self.themeStage = "主题传输状态: 目录刷新完成 (seq=\(catalog.seq), 激活槽位 #\(catalog.activeSlot == MthClient.builtinSlot ? "内置" : String(catalog.activeSlot)))"
                     self.log("目录刷新: 激活=\(catalog.activeSlot) seq=\(catalog.seq) 上限=\(catalog.maxThemeBytes) B")
                 }
@@ -696,6 +708,181 @@ final class AppModel: ObservableObject {
                     self.themeBusy = false
                     self.themeStage = "主题查询失败: \(error.localizedDescription)"
                     self.log("[ERR] \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    func configureSmartRange(resetLearning: Bool = false) {
+        let host = tftIP.trimmingCharacters(in: .whitespaces)
+        guard !host.isEmpty, !themeBusy else { return }
+        let input = smartRangeCapacityInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let ampHours = Double(input), ampHours.isFinite else {
+            notice = "请输入电池额定容量 (Ah)，范围 10.0 到 250.0"
+            return
+        }
+        guard ampHours >= 10.0, ampHours <= 250.0 else {
+            notice = "电池容量范围需为 10.0 到 250.0 Ah"
+            return
+        }
+        let capacityDah = Int((ampHours * 10).rounded())
+        themeBusy = true
+        themeStage = resetLearning ? "正在重置智能续航学习..." : "正在保存智能续航容量..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let client = try self.makeThemeClient(host: host)
+                defer { client.close() }
+                let status = try client.configureSmartRange(capacityDah: capacityDah, resetLearning: resetLearning)
+                self.ui {
+                    self.themeBusy = false
+                    self.smartRangeStatus = status
+                    self.themeStage = "智能续航配置已更新"
+                    self.log("智能续航容量已设置为 \(Double(capacityDah) / 10.0) Ah\(resetLearning ? "，学习数据已重置" : "")")
+                }
+            } catch {
+                self.ui {
+                    self.themeBusy = false
+                    self.themeStage = "智能续航配置失败: \(error.localizedDescription)"
+                    self.log("[ERR] 智能续航配置失败: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    func disableSmartRange() {
+        let host = tftIP.trimmingCharacters(in: .whitespaces)
+        guard !host.isEmpty, !themeBusy else { return }
+        themeBusy = true
+        themeStage = "正在恢复原厂续航..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let client = try self.makeThemeClient(host: host)
+                defer { client.close() }
+                let status = try client.configureSmartRange(capacityDah: 0)
+                self.ui {
+                    self.themeBusy = false
+                    self.smartRangeStatus = status
+                    self.themeStage = "已恢复原厂续航"
+                    self.log("智能续航已关闭，车机恢复原厂续航显示")
+                }
+            } catch {
+                self.ui {
+                    self.themeBusy = false
+                    self.themeStage = "恢复原厂续航失败: \(error.localizedDescription)"
+                    self.log("[ERR] 恢复原厂续航失败: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    func loadFsDirectory(_ path: String) {
+        let host = tftIP.trimmingCharacters(in: .whitespaces)
+        guard !host.isEmpty, !themeBusy else { return }
+        themeBusy = true
+        dataFsPath = path
+        dataFsEntries = []
+        themeStage = "正在读取 \(path)..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let client = try self.makeThemeClient(host: host)
+                defer { client.close() }
+                let entries = try client.listFsDir(path: path)
+                let stats = try self.optionalIfUnsupported { try client.fsStat() }
+                self.ui {
+                    self.themeBusy = false
+                    self.dataFsEntries = entries
+                    self.dataFsStat = stats
+                    self.themeStage = "已读取 \(path)（\(entries.count) 项）"
+                }
+            } catch {
+                self.ui {
+                    self.themeBusy = false
+                    self.dataFsEntries = []
+                    self.themeStage = "读取目录失败: \(error.localizedDescription)"
+                    self.log("[ERR] 读取 \(path) 失败: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    func deleteFsEntry(_ entry: MthClient.FsEntry) {
+        let host = tftIP.trimmingCharacters(in: .whitespaces)
+        guard !host.isEmpty, !themeBusy, entry.canDelete else { return }
+        let currentPath = dataFsPath
+        themeBusy = true
+        themeStage = "正在删除 \(entry.fullPath)..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let client = try self.makeThemeClient(host: host)
+                defer { client.close() }
+                let freedBytes = try client.deleteFsEntry(entry)
+                let stats: MthClient.FsStat?
+                let entries: [MthClient.FsEntry]
+                do {
+                    stats = try self.optionalIfUnsupported { try client.fsStat() }
+                    entries = try client.listFsDir(path: currentPath)
+                } catch {
+                    self.ui {
+                        self.themeBusy = false
+                        self.dataFsEntries = []
+                        self.themeStage = "已删除 \(entry.name)，但目录刷新失败: \(error.localizedDescription)"
+                        self.log("[ERR] 项目已删除，但刷新目录失败: \(error.localizedDescription)")
+                    }
+                    return
+                }
+                self.ui {
+                    self.themeBusy = false
+                    self.dataFsStat = stats
+                    self.dataFsEntries = entries
+                    self.themeStage = "已删除 \(entry.name)，释放 \(freedBytes) B"
+                    self.log("已删除 /data/mios 项目 \(entry.fullPath)，释放 \(freedBytes) B")
+                }
+            } catch {
+                self.ui {
+                    self.themeBusy = false
+                    self.themeStage = "删除失败: \(error.localizedDescription)"
+                    self.log("[ERR] 删除 \(entry.fullPath) 失败: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    func cleanMiosOrphans() {
+        let host = tftIP.trimmingCharacters(in: .whitespaces)
+        guard !host.isEmpty, !themeBusy else { return }
+        let currentPath = dataFsPath
+        themeBusy = true
+        themeStage = "正在清理 MiOS 残留..."
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let client = try self.makeThemeClient(host: host)
+                defer { client.close() }
+                let result = try client.fsStat(cleanOrphans: true)
+                let entries: [MthClient.FsEntry]?
+                do {
+                    entries = try client.listFsDir(path: currentPath)
+                } catch {
+                    self.ui {
+                        self.themeBusy = false
+                        self.dataFsStat = result
+                        self.dataFsEntries = []
+                        self.themeStage = "清理已执行，释放 \(result.reclaimedBytes) B；目录刷新失败: \(error.localizedDescription)"
+                        self.log("[ERR] MiOS 残留清理后刷新目录失败: \(error.localizedDescription)")
+                    }
+                    return
+                }
+                self.ui {
+                    self.themeBusy = false
+                    self.dataFsStat = result
+                    if let entries { self.dataFsEntries = entries }
+                    self.themeStage = "清理完成：释放 \(result.reclaimedBytes) B，\(result.reclaimedFiles) 个残留文件"
+                    self.log("MiOS 残留清理完成：\(result.reclaimedFiles) 项，释放 \(result.reclaimedBytes) B")
+                }
+            } catch {
+                self.ui {
+                    self.themeBusy = false
+                    self.themeStage = "清理残留失败: \(error.localizedDescription)"
+                    self.log("[ERR] 清理 MiOS 残留失败: \(error.localizedDescription)")
                 }
             }
         }
@@ -864,6 +1051,14 @@ final class AppModel: ObservableObject {
 
     private func ui(_ work: @escaping () -> Void) {
         DispatchQueue.main.async(execute: work)
+    }
+
+    private func optionalIfUnsupported<T>(_ operation: () throws -> T) throws -> T? {
+        do {
+            return try operation()
+        } catch let error as MthStatusError where error.status == MthStatus.badRequest.rawValue {
+            return nil
+        }
     }
 
     var versionBanner: (text: String, color: Color) {

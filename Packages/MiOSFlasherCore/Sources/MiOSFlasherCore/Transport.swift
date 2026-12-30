@@ -44,12 +44,17 @@ public enum MthHeader {
             && response.u32le(at: 8) == reqId
     }
 
-    /// COMMIT / SELECT / DELETE touch Flash and may take seconds.
+    /// Flash and /data operations may take several seconds on the dashboard.
     public static func isFlashOp(_ op: UInt8) -> Bool {
         let base = op & 0x7F
         return base == MthClient.Op.commit.rawValue
             || base == MthClient.Op.select.rawValue
             || base == MthClient.Op.delete.rawValue
+            || base == MthClient.Op.fsStat.rawValue
+            || base == MthClient.Op.fsList.rawValue
+            || base == MthClient.Op.fsDelete.rawValue
+            || base == MthClient.Op.rangeGet.rawValue
+            || base == MthClient.Op.rangeSet.rawValue
     }
 }
 
@@ -72,10 +77,12 @@ public enum MthStatus: Int {
     case crc = 5
     case badNtm = 6
     case busyOta = 7
+    case noSpace = 8
+    case noMemory = 9
 
     var isFatal: Bool {
         switch self {
-        case .moving, .full, .badNtm, .busyOta: return true
+        case .moving, .full, .badNtm, .busyOta, .noSpace, .noMemory: return true
         default: return false
         }
     }
@@ -90,6 +97,8 @@ public enum MthStatus: Int {
         case .badNtm: return "车机拒绝了该主题包 (NTM1 格式或指令越界校验未通过)"
         case .busyOta: return "车机正在升级固件，暂不可上传主题"
         case .badRequest: return "车机返回请求错误 (status=1)"
+        case .noSpace: return "车机 /data 分区空间不足，请清理 MiOS 残留或删除旧主题"
+        case .noMemory: return "车机无法分配所需内存，请稍后重试"
         }
     }
 }

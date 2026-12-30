@@ -194,7 +194,7 @@ struct ContentView: View {
                     OtaCard(showFirmwarePicker: $showFirmwarePicker, confirmFlash: $confirmFlash)
                     ThemeCard(showThemePicker: $showThemePicker)
                     LogCard()
-                    Text("协议移植自 miosflasher_v1.6.3.apk (com.mios.flasher) · 仅用于自车仪表固件/主题维护")
+                    Text("协议移植自 miosflasher_v1.7.1.apk (com.mios.flasher) · 仅用于自车仪表固件/主题维护")
                         .font(.system(size: 10))
                         .foregroundColor(Palette.muted)
                         .multilineTextAlignment(.center)
@@ -249,7 +249,7 @@ struct HeaderCard: View {
                 Spacer()
             }
             HStack(spacing: 6) {
-                Pill(text: "v1.6.3 iOS", color: Palette.blue)
+                Pill(text: "v1.7.1 iOS", color: Palette.blue)
                 Pill(text: model.buildLabel, color: Palette.muted)
                 Pill(text: model.bluetoothReady ? "蓝牙已就绪" : "蓝牙未就绪",
                      color: model.bluetoothReady ? Palette.green : Palette.amber)
@@ -574,7 +574,7 @@ struct OtaCard: View {
                 Text("· 刷写中保持仪表供电，切勿断电或远离热点")
                 Text("· 完成后仪表自动重启并校验 A/B 分区（30–60 秒）")
                 Text("· 回滚请选择「原厂 2.5.15 回滚包」，流程完全一致")
-                Text("· 本版支持 mios-tft v1.6.3：全车型 E/C/F/D/ES/S 档位适配、EXT_GEAR_RAW (199) 原始档位寄存器，向后兼容旧主题")
+                Text("· 本版支持 mios-tft v1.7.1：智能续航 v2、开机动画与快捷键更新；刷写前仍须确认 TFT 版本为 2.5.15")
             }
             .font(.system(size: 10))
             .foregroundColor(Palette.muted)
@@ -616,6 +616,11 @@ struct ThemeCard: View {
     @EnvironmentObject private var model: AppModel
     @Binding var showThemePicker: Bool
     @State private var pendingDelete: MthClient.SlotInfo?
+    @State private var showDataManager = false
+    @State private var showResetRangeConfirmation = false
+    @State private var showDisableRangeConfirmation = false
+    @State private var showCleanupConfirmation = false
+    @State private var showCapacityChangeConfirmation = false
 
     var body: some View {
         CardContainer(title: "④ 主题管理 (MTH1 / NTM1)",
@@ -625,6 +630,10 @@ struct ThemeCard: View {
                              icon: "arrow.clockwise", filled: true, disabled: model.themeBusy) {
                     model.refreshCatalog()
                 }
+                ActionButton(title: "/data 管理", icon: "externaldrive") {
+                    showDataManager = true
+                    model.loadFsDirectory("/data")
+                }.disabled(model.tftIP.isEmpty || model.themeBusy)
                 ActionButton(title: "导入 .ntm", icon: "square.and.arrow.down") {
                     model.log("正在打开系统文件选择器…")
                     showThemePicker = true
@@ -705,7 +714,81 @@ struct ThemeCard: View {
                 }
             }
 
-            Text("· v1.6.3 已内置 小米澎湃 OS·光域（置顶）/ EVA / BMW iDrive 8 / KTM 赛道四套主题；旧槽位不会自动覆盖，请先切回内置或删除旧槽位")
+            if let fs = model.dataFsStat, fs.totalBytes > 0 {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("/data \(byteCount(fs.usedBytes)) / \(byteCount(fs.totalBytes)) · 剩余 \(byteCount(fs.freeBytes))")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(fs.orphanFiles > 0 ? Palette.amber : Palette.muted)
+                    ProgressView(value: Double(fs.usedBytes), total: Double(fs.totalBytes))
+                        .progressViewStyle(LinearProgressViewStyle(tint: fs.orphanFiles > 0 ? Palette.amber : Palette.blue))
+                    Text("MiOS \(byteCount(fs.miosBytes)) · 残留 \(fs.orphanFiles) 项 / \(byteCount(fs.orphanBytes))")
+                        .font(.system(size: 10))
+                        .foregroundColor(Palette.muted)
+                    HStack {
+                        ActionButton(title: "清理 MiOS 残留", icon: "sparkles",
+                                     color: Palette.amber, disabled: model.themeBusy || model.tftIP.isEmpty || fs.orphanFiles == 0) {
+                            showCleanupConfirmation = true
+                        }
+                        ActionButton(title: "打开 /data 文件管理", icon: "folder",
+                                     disabled: model.themeBusy || model.tftIP.isEmpty) {
+                            showDataManager = true
+                            model.loadFsDirectory("/data")
+                        }
+                    }
+                }
+            } else {
+                Text("/data 分区统计与文件管理需要 v1.7.1 固件；点击「刷新目录」重新查询")
+                    .font(.system(size: 10))
+                    .foregroundColor(Palette.muted)
+            }
+
+            VStack(alignment: .leading, spacing: 7) {
+                Text("智能续航 v2")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(Palette.green)
+                Text("输入电池标称容量后启用学习续航；更改容量会重置旧学习数据。")
+                    .font(.system(size: 10))
+                    .foregroundColor(Palette.muted)
+                HStack(spacing: 8) {
+                    TextField("容量 Ah (10.0–250.0)", text: $model.smartRangeCapacityInput)
+                        .keyboardType(.decimalPad)
+                        .textFieldStyle(.roundedBorder)
+                    Button("保存并启用") {
+                        if let current = model.smartRangeStatus,
+                           current.isEnabled,
+                           let input = Double(model.smartRangeCapacityInput),
+                           input.isFinite,
+                           input >= 10.0,
+                           input <= 250.0,
+                           Int((input * 10).rounded()) != current.capacityDah {
+                            showCapacityChangeConfirmation = true
+                        } else {
+                            model.configureSmartRange()
+                        }
+                    }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Palette.green)
+                        .disabled(model.themeBusy || model.tftIP.isEmpty)
+                }
+                HStack(spacing: 8) {
+                    ActionButton(title: "重置学习数据", icon: "arrow.counterclockwise",
+                                 color: Palette.amber, disabled: model.themeBusy) {
+                        showResetRangeConfirmation = true
+                    }
+                    ActionButton(title: "关闭并恢复原厂", icon: "arrow.uturn.backward",
+                                 color: Palette.muted, disabled: model.themeBusy) {
+                        showDisableRangeConfirmation = true
+                    }
+                }
+                Text(smartRangeSummary(model.smartRangeStatus))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(model.smartRangeStatus?.isEnabled == true ? Palette.green : Palette.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.18)))
+
+            Text("· v1.7.1 内置 小米澎湃 OS·光域 / EVA / BMW iDrive 8 / KTM 赛道主题；主题槽位不会自动覆盖，更新前请先切回内置或删除旧槽位")
                 .font(.system(size: 10))
                 .foregroundColor(Palette.muted)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -730,6 +813,40 @@ struct ThemeCard: View {
             }
             Button("取消", role: .cancel) { pendingDelete = nil }
         }
+        .confirmationDialog("重置智能续航学习数据？",
+                            isPresented: $showResetRangeConfirmation,
+                            titleVisibility: .visible) {
+            Button("重置并启用", role: .destructive) {
+                model.configureSmartRange(resetLearning: true)
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将按当前输入容量重新学习长期电耗与温区数据。")
+        }
+        .confirmationDialog("确认修改电池容量？",
+                            isPresented: $showCapacityChangeConfirmation,
+                            titleVisibility: .visible) {
+            Button("修改并重新学习", role: .destructive) {
+                model.configureSmartRange()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("容量变更会重置旧学习数据，并按新容量重新收敛。")
+        }
+        .confirmationDialog("关闭智能续航并恢复原厂显示？",
+                            isPresented: $showDisableRangeConfirmation,
+                            titleVisibility: .visible) {
+            Button("恢复原厂", role: .destructive) { model.disableSmartRange() }
+            Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog("清理 MiOS 残留文件？",
+                            isPresented: $showCleanupConfirmation,
+                            titleVisibility: .visible) {
+            Button("清理残留", role: .destructive) { model.cleanMiosOrphans() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("仅清理车机标记为无效的旧槽位和临时文件，不会删除正在使用的主题。")
+        }
         .sheet(isPresented: $showThemePicker) {
             DocumentPicker(
                 onPick: { url in
@@ -742,6 +859,9 @@ struct ThemeCard: View {
                 }
             )
         }
+        .sheet(isPresented: $showDataManager) {
+            DataFsManagerView()
+        }
     }
 
     private func themeColor(_ theme: BuiltinTheme) -> Color {
@@ -751,6 +871,177 @@ struct ThemeCard: View {
         case .bmw: return Palette.blue
         case .ktm: return Palette.green
         }
+    }
+
+    private func byteCount(_ bytes: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+    }
+
+    private func smartRangeSummary(_ status: MthClient.SmartRangeStatus?) -> String {
+        guard let status else {
+            return "未查询到状态；请刷新目录，并确认已刷入 v1.7.1 固件。"
+        }
+        let sensor: String
+        if status.isProxyPv {
+            sensor = "P/V"
+        } else if status.isLiveCurrOk {
+            sensor = "BMS 电流"
+        } else if status.isLiveVoltOk {
+            sensor = "DIS 实时电压"
+        } else {
+            sensor = "等待采样"
+        }
+        let temperature = status.isTempValid
+            ? "\(status.ambientTempC)°C · 低温权重 \(status.coldWeightPct)%"
+            : "温度未同步"
+        guard status.isEnabled else {
+            return String(format: "未启用 · 原厂续航 %.1f km · %@ · %@", Double(status.stockRangeDkm) / 10, sensor, temperature)
+        }
+        let stage = status.state >= 2 ? "已收敛" : "学习中"
+        let charging = status.isCharging ? " · 充电中" : ""
+        let consumption = status.liveVoltCv >= 2500
+            ? String(format: "%.1f mAh/km (≈ %.1f Wh/km)",
+                     Double(status.qEff01mAh) / 10,
+                     Double(status.qEff01mAh) * 0.000001 * Double(status.liveVoltCv))
+            : String(format: "%.1f mAh/km", Double(status.qEff01mAh) / 10)
+        return String(format: "已启用 · %@%@ · 标称 %.1f Ah / 温区可用 %.1f Ah · 截止 %.2f%%\n当前 %.1f km (目标 %.1f / 原厂 %.1f) · 满电 %.1f km\n长期电耗 %@ · %@ · %@ · 学习 %.1f / 120 km · 累计 %u km",
+                      stage,
+                      charging,
+                      Double(status.capacityDah) / 10,
+                      Double(status.cEffDah) / 10,
+                      Double(status.reservePctX4) * 0.25,
+                      Double(status.dispRangeDkm) / 10,
+                      Double(status.targetRangeDkm) / 10,
+                      Double(status.stockRangeDkm) / 10,
+                      Double(status.fullRangeDkm) / 10,
+                      consumption,
+                      sensor,
+                      temperature,
+                      Double(status.learnedMaturityDkm) / 10,
+                      status.lifetimeKm)
+    }
+}
+
+private struct DataFsManagerView: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var pendingDelete: MthClient.FsEntry?
+    @State private var showCleanupConfirmation = false
+
+    private var isInMiosArea: Bool {
+        model.dataFsPath == "/data/mios" || model.dataFsPath.hasPrefix("/data/mios/")
+    }
+
+    var body: some View {
+        NavigationView {
+            VStack(spacing: 10) {
+                if let stats = model.dataFsStat, stats.totalBytes > 0 {
+                    Text("总计 \(byteCount(stats.totalBytes)) · 已用 \(byteCount(stats.usedBytes)) · 可用 \(byteCount(stats.freeBytes))\nMiOS \(byteCount(stats.miosBytes)) · 残留 \(byteCount(stats.orphanBytes))")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(Palette.text)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Text("\(model.dataFsPath) · \(isInMiosArea ? "MiOS 可管理区" : "系统区，只读")")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(isInMiosArea ? Palette.green : Palette.amber)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack {
+                    Button("上级") {
+                        model.loadFsDirectory(parentPath)
+                    }
+                    .disabled(model.themeBusy || model.tftIP.isEmpty || model.dataFsPath == "/data")
+                    Button("/data/mios") { model.loadFsDirectory("/data/mios") }
+                        .disabled(model.themeBusy || model.tftIP.isEmpty || model.dataFsPath == "/data/mios")
+                    Button("刷新") { model.loadFsDirectory(model.dataFsPath) }
+                        .disabled(model.themeBusy || model.tftIP.isEmpty)
+                    Button("清理残留") { showCleanupConfirmation = true }
+                        .disabled(model.themeBusy || model.tftIP.isEmpty || (model.dataFsStat?.orphanFiles ?? 0) == 0)
+                }
+                .font(.system(size: 11))
+                Text(model.themeStage)
+                    .font(.system(size: 10))
+                    .foregroundColor(Palette.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                List(model.dataFsEntries) { entry in
+                    HStack(spacing: 8) {
+                        Image(systemName: entry.isDirectory ? "folder.fill" : "doc")
+                            .foregroundColor(entry.isDirectory ? Palette.blue : Palette.muted)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.name + (entry.isDirectory ? "/" : ""))
+                                .font(.system(size: 12, weight: .medium))
+                            Text(entryDescription(entry))
+                                .font(.system(size: 10))
+                                .foregroundColor(Palette.muted)
+                        }
+                        Spacer()
+                        if entry.isDirectory {
+                            Button("打开") { model.loadFsDirectory(entry.fullPath) }
+                                .disabled(model.themeBusy)
+                        } else if entry.canDelete {
+                            Button(role: .destructive) { pendingDelete = entry } label: {
+                                Image(systemName: "trash")
+                            }
+                            .disabled(model.themeBusy)
+                        }
+                    }
+                    .listRowBackground(Palette.card)
+                }
+                .listStyle(.plain)
+            }
+            .padding(.horizontal, 12)
+            .background(Palette.background.ignoresSafeArea())
+            .navigationTitle("/data 文件管理")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .confirmationDialog("删除 \(pendingDelete?.name ?? "此项目")？",
+                            isPresented: Binding(get: { pendingDelete != nil },
+                                                 set: { if !$0 { pendingDelete = nil } }),
+                            titleVisibility: .visible) {
+            Button("删除", role: .destructive) {
+                if let entry = pendingDelete { model.deleteFsEntry(entry) }
+                pendingDelete = nil
+            }
+            Button("取消", role: .cancel) { pendingDelete = nil }
+        } message: {
+            Text("仅可删除 /data/mios 下标记为残留或附加内容的项目；系统目录和正在使用的主题受保护。")
+        }
+        .confirmationDialog("清理 MiOS 残留文件？",
+                            isPresented: $showCleanupConfirmation,
+                            titleVisibility: .visible) {
+            Button("清理残留", role: .destructive) { model.cleanMiosOrphans() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("只清理由车机标记为无效的旧槽位和临时文件。")
+        }
+    }
+
+    private var parentPath: String {
+        guard model.dataFsPath != "/data" else { return "/data" }
+        let parent = String(model.dataFsPath.dropLast(model.dataFsPath.split(separator: "/").last?.count ?? 0))
+        return parent.hasSuffix("/") && parent.count > 5 ? String(parent.dropLast()) : "/data"
+    }
+
+    private func byteCount(_ bytes: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+    }
+
+    private func entryDescription(_ entry: MthClient.FsEntry) -> String {
+        if entry.isDirectory { return "目录" }
+        let label: String
+        switch entry.tag {
+        case 0: label = "系统文件 · 只读"
+        case 1: label = "正在使用 · 受保护"
+        case 2: label = "MiOS 残留 · 可清理"
+        case 3: label = "MiOS 附加文件"
+        default: label = "只读"
+        }
+        return "\(label) · \(byteCount(entry.size))"
     }
 }
 

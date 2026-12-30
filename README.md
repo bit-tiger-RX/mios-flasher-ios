@@ -1,10 +1,10 @@
 # MIOS Flasher · iOS（九号 TFT 2.5.15「米系」仪表固件 / 主题刷写器）
 
-把 Android 版 `miosflasher_v1.6.3.apk`（`com.mios.flasher`，来自 [ninebot-tft-miui-firmware](https://github.com/ampm801031-ux/ninebot-tft-miui-firmware)）**完整逆向后重写为 Swift/SwiftUI 的 iOS 实现**，协议层与 Android 原实现逐字节一致，由 GitHub Actions 云端编译产出**未签名 IPA**。
+把 Android 版 `miosflasher_v1.7.1.apk`（`com.mios.flasher`，来自 [ninebot-tft-miui-firmware](https://github.com/ampm801031-ux/ninebot-tft-miui-firmware)）**完整逆向后重写为 Swift/SwiftUI 的 iOS 实现**，协议层与 Android 原实现逐字节一致，由 GitHub Actions 云端编译产出 IPA。
 
 > 只用于自己车辆仪表的固件升级与主题维护。刷机有风险，请确认 TFT 版本为 **2.5.15（0x025F）** 再操作。
 >
-> **Git 历史中不包含第三方固件包与主题包**（云端构建时会从上游 v1.6.3 Release 临时下载并打进入 IPA）（`mios-tft.bin`、原厂回滚包、`xiaomi_os.ntm` / `eva_system01.ntm` 等均已移除且不进入 Git 历史），请自行从官方 APK / Release 提取后通过 App 的「导入本地固件 / 本地主题」加载，或自行放入 `App/Resources/` 本地构建。
+> **Git 历史中不包含第三方固件包与主题包**（云端构建时会从上游 v1.7.1 Release 临时下载并打进入 IPA）（`mios-tft.bin`、原厂回滚包、`xiaomi_os.ntm` / `eva_system01.ntm` 等均不进入 Git 历史），请自行从官方 APK / Release 提取后通过 App 的「导入本地固件 / 本地主题」加载，或自行放入 `App/Resources/` 本地构建。
 
 ---
 
@@ -17,6 +17,8 @@
 | 加入车机热点 | 代码内 Wi-Fi Direct 自动连接 | ⚠️ **需手动**：系统设置 → 无线局域网 → 选车机 SSID（iOS 禁止第三方 App 无授权加入热点；`NEHotspotConfiguration` 需要专属 entitlement，未签名 IPA 无法使用） |
 | 固件 OTA（TCP 16868） | ✅ | ✅ 同一 BEGIN/WRITE/CRC/RESET 流程、128 B 分块、批量 ack、断点续传 |
 | 主题管理（MTH1，TCP/UDP 16869） | ✅ | ✅ 同一 `MTH1` 报文、8 槽位、分页 LIST、CRC32 逐块校验 |
+| 智能续航 v2（MTH1 0x40/0x41） | ✅ | ✅ 电池容量配置、学习状态查询、重置与恢复原厂续航 |
+| `/data` 分区管理（MTH1 0x30–0x32） | ✅ | ✅ 容量/残留统计、残留清理、目录浏览；删除仅开放 `/data/mios` 可清理项目 |
 | 固件包校验（D2X5） | ✅ | ✅ 4 分区 + 4 个 .md5 + 尾部魔数 + xip/MMU/romfs 结构校验全保留 |
 | 内置资源 | APK assets | ⚠️ 仓库不分发第三方固件/主题二进制；本地仅有文件时 App 会启用内置选项并校验 SHA-256，否则使用本地导入 |
 
@@ -113,7 +115,7 @@ op：`HELLO(1)` `LIST(2)` `BEGIN(16)` `DATA(17)` `COMMIT(18)` `ABORT(19)` `SELEC
 
 ### 4.1 云端（推荐，产物即未签名 IPA）
 
-推送到 `main` 或手动触发 `Build unsigned IPA`：
+推送到 `main` 或手动触发 `Build unsigned IPA`。当前产物命名为 `MiOSFlasher-1.7.1-unsigned.ipa`、`MiOSFlasher-1.7.1-adhoc.ipa` 和带热点 entitlement 的变体：
 
 ```
 Actions → Build unsigned IPA → Run workflow
@@ -145,7 +147,7 @@ swift test
 2. **读取 Wi-Fi 参数**：点「通过蓝牙读取车机 Wi-Fi 参数」，会拿到车机热点 SSID / 密码 / IP / 端口。
 3. **加入热点**：系统设置 → 无线局域网 → 选择该 SSID（iOS 限制，无法自动加入）→ 回 App 点「测试连通」。
 4. **刷固件**：选包（米系 / 原厂回滚 / 本地导入）→「校验固件包」看分区表 →「开始刷机」。
-5. **管主题**：卡片 ④「刷新目录」→ 上传 `.ntm`（v1.6.3 内置 `xiaomi_os.ntm` 小米澎湃 OS · 光域 / `eva_system01.ntm` / `bmw_id8.ntm` / `ktm_track_big.ntm`）→ 切换 / 删除槽位。
+5. **管主题**：卡片 ④「刷新目录」→ 上传 `.ntm`（v1.7.1 内置 `xiaomi_os.ntm` 小米澎湃 OS · 光域 / `eva_system01.ntm` / `bmw_id8.ntm` / `ktm_track_big.ntm`）→ 切换 / 删除槽位。
 
 ### 未签名 IPA 怎么装
 
@@ -173,9 +175,9 @@ swift test
 
 ---
 
-## 7. 同步上游更新（上游仓库已到 v1.6.3）
+## 7. 同步上游更新（上游仓库已到 v1.7.1）
 
-上游每发一版，按下面四步同步即可，本仓库已按此流程对齐到 **v1.6.3**：
+上游每发一版，按下面四步同步即可，本仓库已按此流程对齐到 **v1.7.1**：
 
 1. **拉新包**：`gh release download <tag> --repo ampm801031-ux/ninebot-tft-miui-firmware`，拿到新 APK 与新资产。
 2. **判协议是否变了**：`jadx -d src --no-res <apk>`，与上一版反编译结果比对
@@ -184,6 +186,20 @@ swift test
    （jadx 偶尔会把某些方法判为"Method not decompiled"，那是反编译失败不是改动，用 `--fallback` 或比对字面量/常量确认。）
 3. **换本地内置资源（可选）**：`unzip -p <apk> assets/xxx > App/Resources/xxx`，并更新 `AppModel.miosAsset` 的 `expectedSize` / `expectedSha256` 与界面版本文案。`App/Resources/*.bin|*.ntm` 已被 `.gitignore` 忽略，只留在本地，不要提交。
 4. **验证 + 云编译**：`swift test`（核心层）→ 推送 → 等 macos-15 Actions → `gh release upload` 更新资产。
+
+### v1.7.1 同步记录（2026-12-28）
+
+| 项目 | v1.6.3 | v1.7.1 |
+| --- | --- | --- |
+| `mios-tft.bin` | 4,162,727 B / `8aaac709…` | **4,165,157 B / `d150fbf2…`** |
+| `xiaomi_os.ntm` | 886,664 B / `a2c3bc11…` | **869,600 B / `d20ff38a…`** |
+| `eva_system01.ntm` | 463,316 B / `9014288d…` | **474,428 B / `e4f666bf…`** |
+| `bmw_id8.ntm` | 950,664 B | **961,528 B / `ba476951…`** |
+| `ktm_track_big.ntm` | 482,000 B | **495,280 B / `422d723a…`** |
+| iOS 侧 | 1.6.3 build16 | **1.7.1 build17**：移植智能续航 v2、`/data` 容量与残留管理、受限文件浏览/删除；同步最新内置资源和版本校验 |
+| 固件侧更新 | — | 新增跳过开机动画与长按滚轮快捷键；由 v1.7.1 固件提供，需刷新本版固件后生效 |
+
+`/data` 文件浏览默认只读系统区，删除 API 和 UI 都限制在 `/data/mios/` 子路径；运行中主题槽位由车机保护。智能续航配置支持 10.0–250.0 Ah，0 表示关闭并恢复原厂续航。
 
 ### v1.6.3 同步记录（2026-12-22）
 

@@ -24,6 +24,11 @@ public final class MthClient {
         case abort = 19
         case select = 32
         case delete = 33
+        case fsStat = 48
+        case fsList = 49
+        case fsDelete = 50
+        case rangeGet = 64
+        case rangeSet = 65
     }
 
     public struct SlotInfo: Identifiable {
@@ -49,6 +54,64 @@ public final class MthClient {
     public struct SelectResult {
         public let activeSlot: Int
         public let seq: UInt32
+    }
+
+    public struct FsStat {
+        public let totalBytes: UInt64
+        public let freeBytes: UInt64
+        public let usedBytes: UInt64
+        public let miosBytes: UInt64
+        public let orphanBytes: UInt64
+        public let blockSize: Int
+        public let miosFiles: Int
+        public let orphanFiles: Int
+        public let reclaimedBytes: UInt64
+        public let reclaimedFiles: Int
+    }
+
+    public struct FsEntry: Identifiable {
+        public let name: String
+        public let fullPath: String
+        public let size: UInt64
+        public let isDirectory: Bool
+        public let tag: Int
+        public var id: String { fullPath }
+
+        public var canDelete: Bool {
+            let components = fullPath.split(separator: "/", omittingEmptySubsequences: false)
+            return fullPath.hasPrefix("/data/mios/")
+                && !fullPath.contains("//")
+                && !fullPath.contains("\0")
+                && !components.contains("..")
+                && !components.contains(".")
+                && (isDirectory || tag == 2 || tag == 3)
+        }
+    }
+
+    public struct SmartRangeStatus {
+        public let capacityDah: Int
+        public let state: Int
+        public let flags: Int
+        public let qEff01mAh: Int
+        public let cEffDah: Int
+        public let fullRangeDkm: Int
+        public let dispRangeDkm: Int
+        public let targetRangeDkm: Int
+        public let stockRangeDkm: Int
+        public let learnedMaturityDkm: Int
+        public let ambientTempC: Int
+        public let lifetimeKm: UInt32
+        public let liveVoltCv: Int
+        public let reservePctX4: Int
+        public let coldWeightPct: Int
+        public let seq: UInt32
+
+        public var isEnabled: Bool { capacityDah >= 100 && state > 0 }
+        public var isProxyPv: Bool { flags & 1 != 0 }
+        public var isTempValid: Bool { flags & 2 != 0 && ambientTempC > -1000 }
+        public var isLiveVoltOk: Bool { flags & 4 != 0 }
+        public var isLiveCurrOk: Bool { flags & 8 != 0 }
+        public var isCharging: Bool { flags & 16 != 0 }
     }
 
     public typealias ProgressHandler = (_ offset: Int, _ total: Int, _ message: String) -> Void
@@ -107,7 +170,7 @@ public final class MthClient {
                      timeout: TimeInterval? = nil) throws -> [UInt8] {
         let reqId = nextReqId()
         let packet = buildPacket(op: op, slot: slot, reqId: reqId, offset: offset, length: length, crc32: crc32, payload: payload)
-        let effectiveTimeout = timeout ?? (MthHeader.isFlashOp(op.rawValue) ? 14.0 : 3.0)
+        let effectiveTimeout = timeout ?? (MthHeader.isFlashOp(op.rawValue) ? 20.0 : 3.0)
         // 通道负责丢弃不匹配包并在截止时间内重试（UDP 5 次 / TCP 排空错位帧），
         // 与 Android 的 udpExchangeWithReqId 行为一致；这里不再整体重发，
         // 否则会在车机已处理请求时制造重复包并加剧流错位。
@@ -303,6 +366,7 @@ public final class MthClient {
                     progress?(offset, package.totalBytes, "分片校验重试 (\(crcRetries)/\(MthClient.maxChunkCrcRetries))...")
                 } catch let status as MthStatusError {
                     // 车机丢了上传会话（例如重连后槽位失效）：重新 BEGIN 并整包重来
+                    guard !status.mthStatus.isFatal else { throw status }
                     guard reconcileAttempts < MthClient.maxReconcileAttempts else { throw status }
                     reconcileAttempts += 1
                     progress?(0, package.totalBytes, "重新对齐上传会话 (\(reconcileAttempts)/\(MthClient.maxReconcileAttempts))...")
@@ -369,9 +433,164 @@ public final class MthClient {
                     crc32: enforceIdentity ? expectedCrc : 0)
     }
 
+    public func smartRangeStatus() throws -> SmartRangeStatus {
+        let response = try rpc(.rangeGet, slot: 0)
+        return try Self.parseSmartRangeStatus(response)
+    }
+
+    public func configureSmartRange(capacityDah: Int, resetLearning: Bool = false) throws -> SmartRangeStatus {
+        guard capacityDah == 0 || (capacityDah >= 100 && capacityDah <= 2500) else {
+            throw NinebotError.validation("电池容量需为 0 或在 10.0 ~ 250.0 Ah 之间")
+        }
+        let response = try rpc(.rangeSet,
+                               slot: resetLearning ? 1 : 0,
+                               offset: capacityDah)
+        return try Self.parseSmartRangeStatus(response)
+    }
+
+    public func fsStat(cleanOrphans: Bool = false) throws -> FsStat {
+        let response = try rpc(.fsStat, slot: cleanOrphans ? 1 : 0)
+        guard response.count >= 48, response.i32le(at: 16) >= 24 else {
+            throw NinebotError.transport("/data 分区统计返回长度异常 (\(response.count) B)")
+        }
+        return FsStat(totalBytes: Self.readU32(response, at: 24),
+                      freeBytes: Self.readU32(response, at: 28),
+                      usedBytes: Self.readU32(response, at: 32),
+                      miosBytes: Self.readU32(response, at: 36),
+                      orphanBytes: Self.readU32(response, at: 40),
+                      blockSize: Int(response[44]) | (Int(response[45]) << 8),
+                      miosFiles: Int(response[46]),
+                      orphanFiles: Int(response[47]),
+                      reclaimedBytes: cleanOrphans ? Self.readU32(response, at: 12) : 0,
+                      reclaimedFiles: cleanOrphans ? Int(response[6]) : 0)
+    }
+
+    public func listFsDir(path: String) throws -> [FsEntry] {
+        let normalizedPath = try Self.normalizeDataPath(path, allowRoot: true)
+        let payload = Array(normalizedPath.utf8) + [0]
+        var entries = [FsEntry]()
+        var offset = 0
+        var finished = false
+
+        for _ in 0..<64 {
+            let response = try rpc(.fsList, slot: 0, offset: offset, length: 4, payload: payload)
+            let count = response.i32le(at: 12)
+            guard count >= 0, count <= 4,
+                  response.i32le(at: 16) >= count * 72,
+                  response.count >= 24 + count * 72 else {
+                throw NinebotError.transport("目录分页返回异常 (cnt=\(count), len=\(response.count))")
+            }
+            for index in 0..<count {
+                let base = 24 + index * 72
+                let nameBytes = response[(base + 8)..<(base + 72)]
+                guard let end = nameBytes.firstIndex(of: 0) else {
+                    throw NinebotError.transport("目录项名称缺少结束符")
+                }
+                let name = String(decoding: nameBytes[..<end], as: UTF8.self)
+                guard !name.isEmpty, name != ".", name != ".." else { continue }
+                guard !name.contains("/") else {
+                    throw NinebotError.transport("目录项名称包含路径分隔符")
+                }
+                let childPath = normalizedPath == "/data"
+                    ? "/data/\(name)"
+                    : "\(normalizedPath)/\(name)"
+                entries.append(FsEntry(name: name,
+                                       fullPath: childPath,
+                                       size: Self.readU32(response, at: base),
+                                       isDirectory: response[base + 4] != 0,
+                                       tag: Int(response[base + 5])))
+            }
+            guard count > 0, response[6] != 0 else {
+                finished = true
+                break
+            }
+            offset += count
+        }
+        guard finished else {
+            throw NinebotError.transport("目录分页超过安全上限 (64 页)")
+        }
+
+        return entries.sorted {
+            if $0.fullPath == $1.fullPath { return false }
+            if $0.isDirectory != $1.isDirectory { return $0.isDirectory }
+            if $0.fullPath == "/data/mios" { return true }
+            if $1.fullPath == "/data/mios" { return false }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+    }
+
+    @discardableResult
+    public func deleteFsEntry(_ entry: FsEntry) throws -> UInt64 {
+        guard entry.canDelete else {
+            throw NinebotError.validation("防砖保护：只能删除 /data/mios 下标记为可清理的项目")
+        }
+        let normalizedPath = try Self.normalizeDataPath(entry.fullPath, allowRoot: false)
+        guard normalizedPath.hasPrefix("/data/mios/") else {
+            throw NinebotError.validation("防砖保护：只能删除 /data/mios 下的文件或空目录")
+        }
+        let entryPayload = Array(normalizedPath.utf8) + [0]
+        let response = try rpc(.fsDelete, slot: 0, payload: entryPayload)
+        return Self.readU32(response, at: 12)
+    }
+
     public func sendAbort(slot: Int) {
         let packet = buildPacket(op: .abort, slot: slot, reqId: nextReqId(), offset: 0, length: 0, crc32: 0, payload: [])
         _ = try? channel.exchange(packet, timeout: 1.0)
+    }
+
+    private static func parseSmartRangeStatus(_ response: [UInt8]) throws -> SmartRangeStatus {
+        guard response.count >= 56, response.i32le(at: 16) >= 32 else {
+            throw NinebotError.transport("智能续航状态返回长度异常 (\(response.count) B)")
+        }
+        return SmartRangeStatus(
+            capacityDah: readU16(response, at: 24),
+            state: Int(response[26]),
+            flags: Int(response[27]),
+            qEff01mAh: readU16(response, at: 28),
+            cEffDah: readU16(response, at: 30),
+            fullRangeDkm: readU16(response, at: 32),
+            dispRangeDkm: readU16(response, at: 34),
+            targetRangeDkm: readU16(response, at: 36),
+            stockRangeDkm: readU16(response, at: 38),
+            learnedMaturityDkm: readU16(response, at: 40),
+            ambientTempC: Int(Int16(bitPattern: UInt16(readU16(response, at: 42)))),
+            lifetimeKm: UInt32(readU32(response, at: 44)),
+            liveVoltCv: readU16(response, at: 48),
+            reservePctX4: Int(response[50]),
+            coldWeightPct: Int(response[51]),
+            seq: UInt32(readU32(response, at: 52)))
+    }
+
+    private static func readU16(_ bytes: [UInt8], at offset: Int) -> Int {
+        Int(bytes[offset]) | (Int(bytes[offset + 1]) << 8)
+    }
+
+    private static func readU32(_ bytes: [UInt8], at offset: Int) -> UInt64 {
+        UInt64(bytes.u32le(at: offset))
+    }
+
+    private static func normalizeDataPath(_ path: String, allowRoot: Bool) throws -> String {
+        var normalized = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        while normalized.count > 5 && normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        if normalized == "/data" {
+            guard allowRoot else {
+                throw NinebotError.validation("禁止操作 /data 根目录")
+            }
+            return normalized
+        }
+        let components = normalized.split(separator: "/", omittingEmptySubsequences: false)
+        guard normalized.hasPrefix("/data/"),
+              !normalized.contains("//"),
+              !normalized.contains("\0"),
+              !components.contains(".."),
+              !components.contains("."),
+              components.count >= 3,
+              normalized.utf8.count < 64 else {
+            throw NinebotError.validation("仅允许访问 /data 分区下的合法路径")
+        }
+        return normalized
     }
 
     private static func boundedCString(_ bytes: [UInt8]) -> String? {
